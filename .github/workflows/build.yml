@@ -53,7 +53,8 @@ jobs:
         run: |
           state=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq "[.[] | select(.tag_name == \"$TAG\")][0].draft // \"none\"")
           case $state in
-            true) echo "reusing draft $TAG" ;;
+            true) gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" >/dev/null
+                  echo "reusing draft $TAG, now targeting $GITHUB_SHA" ;;
             none) gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$TAG" \
                     --notes "arm64 rootfs packs for PRoot. manifest.json lists every pack with its sha256, sizes and per-distro facts; <id>-aarch64.packages.txt lists the exact packages in each pack." ;;
             *) echo "$TAG is already published" >&2; exit 1 ;;
