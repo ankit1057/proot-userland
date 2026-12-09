@@ -64,10 +64,12 @@ trap 'stop_all; exit 0' TERM INT HUP
 trap stop_all EXIT
 
 # MIT-SHM is off: SysV shared memory is not available to every client under PRoot.
+# GLX is off: the packs ship no OpenGL drivers.
 Xvnc "$DISP" -geometry "$GEOM" -depth 24 -dpi 96 \
   -rfbport -1 -rfbunixpath "$RUN/vnc.sock" -rfbunixmode 0600 -SecurityTypes None \
   -AlwaysShared -AcceptSetDesktopSize -FrameRate "$FPS" \
-  -auth "$XAUTHORITY" -nolisten tcp -nolisten local -extension MIT-SHM -desktop Desktop &
+  -auth "$XAUTHORITY" -nolisten tcp -nolisten local -extension MIT-SHM -extension GLX \
+  -desktop Desktop &
 XPID=$!
 PIDS="$XPID"
 i=0

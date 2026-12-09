@@ -11,7 +11,7 @@ built natively on GitHub Actions `ubuntu-24.04-arm` runners and published as Git
 | `debian-13-base` | Debian 13 "trixie" minbase (mmdebstrap) + base set + Node.js 26 at `/usr/local/lib/nodejs` |
 | `alpine-3.25-base` | Alpine 3.25 minirootfs + base set + Node.js and npm from Alpine (nodejs.org ships no musl build) |
 | `nix-2.36-base` | Debian 13 minbase + base set + Node.js 26 + single-user Nix 2.36 (nixpkgs pinned by revision) |
-| `<distro>-desktop` | Overlay for the matching base pack: XFCE, TigerVNC `Xvnc`, websockify 0.13.0, `desktop-start` / `desktop-stop` |
+| `<distro>-desktop` | Overlay for the matching base pack: XFCE, TigerVNC `Xvnc` (GLX off; no Mesa on apt distros), websockify 0.13.0, `desktop-start` / `desktop-stop`. The Nix overlay uses the Debian 13 package set. |
 
 **Base set:** bash, zsh, coreutils, git, curl, ca-certificates, openssh-client, python3 (with venv and pip),
 unzip, xz, zstd, procps, less, a C/C++ toolchain (`build-essential` / `build-base`) and Node.js.

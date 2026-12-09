@@ -7,7 +7,7 @@ on:
         description: >-
           Legs to build, space-separated: ubuntu-24.04 debian-13 alpine-3.25 nix-2.36.
           Append +desktop to also build that distro's desktop overlay.
-        default: "ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36"
+        default: "ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36+desktop"
       tag:
         description: "Release tag YYYY.MM.DD-N. Empty: build only, no release."
         default: ""
@@ -27,7 +27,7 @@ jobs:
     steps:
       - id: plan
         env:
-          TARGETS: ${{ inputs.targets || 'ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36' }}
+          TARGETS: ${{ inputs.targets || 'ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36+desktop' }}
           TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"

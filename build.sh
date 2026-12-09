@@ -260,6 +260,22 @@ install_websockify() {
   install -m 755 "$HERE/files/websockify" "$R/usr/local/bin/websockify"
 }
 
+# Xvnc runs with GLX disabled (desktop-start passes -extension GLX), so the Mesa drivers and
+# LLVM are dead weight. Empty stand-ins satisfy the GL vendor dependencies of libglx0/libegl1.
+# Their epoch keeps apt from replacing them; install the real packages explicitly to get GL.
+stub_mesa() {
+  local p d
+  for p in libglx-mesa0 libegl-mesa0; do
+    d=$WORK/stub-$p
+    mkdir -p "$d/DEBIAN"
+    printf '%s\n' "Package: $p" "Version: 999:0" "Architecture: arm64" "Multi-Arch: same" \
+      "Maintainer: rootfs builder <root@localhost>" "Section: oldlibs" "Priority: optional" \
+      "Description: empty stand-in, this rootfs ships no OpenGL drivers" > "$d/DEBIAN/control"
+    dpkg-deb --root-owner-group --build "$d" "$R/tmp/$p-stub.deb" >/dev/null
+  done
+  run "dpkg -i /tmp/libglx-mesa0-stub.deb /tmp/libegl-mesa0-stub.deb"
+}
+
 # Fewer processes: hide optional autostart entries (keep the settings daemon), no compositor.
 tune_xfce() {
   local f
@@ -314,12 +330,13 @@ cmd_base() {
 
 cmd_desktop() {
   [ -f "$STATE/base.snap" ] || { echo "run base first" >&2; exit 1; }
-  if [ "$DNAME" = nix ]; then echo "nix desktop overlay: not implemented yet" >&2; exit 1; fi
+  # The Nix pack is a Debian 13 userland plus Nix, so its overlay uses the Debian package set.
   trap umount_chroot EXIT
   mount_chroot
   log "desktop package set"
   if [ "$FAMILY" = apt ]; then
     no_services
+    if [ "${DESKTOP_GL:-0}" = 0 ]; then stub_mesa; fi
     run "apt-get update && apt-get install -y --no-install-recommends $(echo $APT_DESKTOP)"
   else
     run "apk update && apk add $(echo $APK_DESKTOP)"
@@ -349,7 +366,7 @@ cmd_smoke() {
   local res=untested
   trap umount_chroot EXIT
   mount_chroot
-  if run "npm install -g --no-fund --no-audit @anthropic-ai/claude-code > /tmp/agent-smoke.log 2>&1 && claude --version"; then
+  if run "npm install -g --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code > /tmp/agent-smoke.log 2>&1 && claude --version"; then
     res=supported
   else
     tail -n 40 "$R/tmp/agent-smoke.log" >&2 || true
