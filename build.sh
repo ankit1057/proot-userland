@@ -394,6 +394,8 @@ cmd_desktop() {
     # apk reads <repository>/<arch>/APKINDEX.tar.gz
     mkdir -p "$repo/aarch64"
     cp "$D"/tmp/desktop-repo/* "$repo/aarch64/"
+    # architecture-independent packages are looked up under noarch/
+    ln -s aarch64 "$repo/noarch"
     echo $APK_DESKTOP | tr ' ' '\n' > "$S/usr/local/share/desktop/packages"
   fi
   umount_all
