@@ -391,7 +391,9 @@ cmd_desktop() {
       [ -f "$D/tmp/desktop-repo/$f.apk" ] || die "fetched packages do not match the lock: $f.apk missing"
     done < "$STATE/$DESK_ID.packages.txt"
     run "$D" "cd /tmp/desktop-repo && apk index --allow-untrusted -o APKINDEX.tar.gz *.apk"
-    cp "$D"/tmp/desktop-repo/* "$repo/"
+    # apk reads <repository>/<arch>/APKINDEX.tar.gz
+    mkdir -p "$repo/aarch64"
+    cp "$D"/tmp/desktop-repo/* "$repo/aarch64/"
     echo $APK_DESKTOP | tr ' ' '\n' > "$S/usr/local/share/desktop/packages"
   fi
   umount_all

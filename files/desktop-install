@@ -49,6 +49,6 @@ fc-cache -f >/dev/null 2>&1 || true
 
 date -u '+%Y-%m-%dT%H:%M:%SZ' > "$STATE/installed"
 if [ "${DESKTOP_KEEP_REPO:-0}" != 1 ]; then
-  rm -f "$REPO"/*.deb "$REPO"/*.apk
+  rm -f "$REPO"/*.deb "$REPO"/*/*.apk
 fi
 echo "desktop-install: done"
