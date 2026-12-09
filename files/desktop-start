@@ -1,0 +1,101 @@
+#!/bin/sh
+# desktop-start: run an XFCE session on TigerVNC Xvnc and expose it to a local WebSocket client
+# (for example noVNC) through websockify. Stays in the foreground until the X server exits or
+# the script gets TERM/INT/HUP, then stops everything it started.
+#
+# Xvnc listens on a Unix socket only (no TCP port). websockify listens on 127.0.0.1 only and
+# routes each connection by token, read from the file named by DESKTOP_TOKEN_FILE. One line
+# per client:
+#     <token>: unix_socket:<DESKTOP_RUN_DIR>/vnc.sock
+# The client connects to ws://127.0.0.1:<DESKTOP_PORT>/websockify?token=<token>.
+#
+# Environment:
+#   DESKTOP_TOKEN_FILE  required: websockify TokenFile source (keep it mode 0600)
+#   DESKTOP_PORT        WebSocket port on 127.0.0.1           (default 6080)
+#   DESKTOP_DISPLAY     X display                              (default :1)
+#   DESKTOP_GEOMETRY    initial desktop size WxH               (default 1280x720)
+#   DESKTOP_RUN_DIR     sockets, X cookie and pid file          (default /tmp/.desktop)
+#   DESKTOP_FRAMERATE   Xvnc frame rate cap                    (default 30)
+#   DESKTOP_ORIGIN      if set, websockify also requires this exact Origin header
+set -u
+
+DISP=${DESKTOP_DISPLAY:-:1}
+PORT=${DESKTOP_PORT:-6080}
+GEOM=${DESKTOP_GEOMETRY:-1280x720}
+RUN=${DESKTOP_RUN_DIR:-/tmp/.desktop}
+FPS=${DESKTOP_FRAMERATE:-30}
+TOKENS=${DESKTOP_TOKEN_FILE:-}
+N=${DISP#:}
+
+if [ -z "$TOKENS" ] || [ ! -r "$TOKENS" ]; then
+  echo "desktop-start: DESKTOP_TOKEN_FILE must name a readable token file" >&2
+  exit 2
+fi
+
+umask 077
+mkdir -p "$RUN" && chmod 700 "$RUN"
+if [ -f "$RUN/desktop.pid" ] && kill -0 "$(cat "$RUN/desktop.pid")" 2>/dev/null; then
+  echo "desktop-start: already running (pid $(cat "$RUN/desktop.pid"))" >&2
+  exit 3
+fi
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+rm -f "$RUN/vnc.sock" "$RUN/bus" "/tmp/.X11-unix/X$N" "/tmp/.X$N-lock"
+# D-Bus clients need a machine id; create one on first start instead of shipping one.
+if [ ! -s /etc/machine-id ]; then dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true; fi
+echo $$ > "$RUN/desktop.pid"
+
+export DISPLAY="$DISP" XDG_RUNTIME_DIR="$RUN/xdg" XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE
+export NO_AT_BRIDGE=1 GTK_A11Y=none GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix
+unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
+mkdir -p "$XDG_RUNTIME_DIR"
+export XAUTHORITY="$RUN/Xauthority"
+: > "$XAUTHORITY"
+xauth -q -f "$XAUTHORITY" add "$DISP" . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+
+PIDS=""
+stop_all() {
+  trap - EXIT TERM INT HUP
+  for p in $PIDS; do kill "$p" 2>/dev/null; done
+  sleep 1
+  for p in $PIDS; do kill -9 "$p" 2>/dev/null; done
+  rm -f "$RUN/desktop.pid" "$RUN/vnc.sock" "$RUN/bus"
+}
+trap 'stop_all; exit 0' TERM INT HUP
+trap stop_all EXIT
+
+# MIT-SHM is off: SysV shared memory is not available to every client under PRoot.
+Xvnc "$DISP" -geometry "$GEOM" -depth 24 -dpi 96 \
+  -rfbport -1 -rfbunixpath "$RUN/vnc.sock" -rfbunixmode 0600 -SecurityTypes None \
+  -AlwaysShared -AcceptSetDesktopSize -FrameRate "$FPS" \
+  -auth "$XAUTHORITY" -nolisten tcp -nolisten local -extension MIT-SHM -desktop Desktop &
+XPID=$!
+PIDS="$XPID"
+i=0
+while [ $i -lt 150 ]; do
+  [ -S "$RUN/vnc.sock" ] && [ -S "/tmp/.X11-unix/X$N" ] && break
+  kill -0 "$XPID" 2>/dev/null || break
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ ! -S "$RUN/vnc.sock" ] || [ ! -S "/tmp/.X11-unix/X$N" ]; then
+  echo "desktop-start: Xvnc did not come up" >&2
+  exit 1
+fi
+
+set -- --token-plugin TokenFile --token-source "$TOKENS"
+if [ -n "${DESKTOP_ORIGIN:-}" ]; then
+  set -- "$@" --auth-plugin ExpectOrigin --auth-source "$DESKTOP_ORIGIN"
+fi
+websockify "$@" "127.0.0.1:$PORT" &
+PIDS="$! $PIDS"
+
+dbus-daemon --session --nofork --nopidfile --address="unix:path=$RUN/bus" &
+PIDS="$! $PIDS"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus"
+i=0
+while [ $i -lt 50 ] && [ ! -S "$RUN/bus" ]; do sleep 0.1; i=$((i + 1)); done
+
+xfce4-session &
+PIDS="$! $PIDS"
+
+wait "$XPID"

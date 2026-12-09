@@ -1,0 +1,17 @@
+#!/bin/sh
+# desktop-stop: stop a session started by desktop-start (same DESKTOP_RUN_DIR).
+RUN=${DESKTOP_RUN_DIR:-/tmp/.desktop}
+PIDFILE=$RUN/desktop.pid
+if [ ! -f "$PIDFILE" ]; then
+  echo "desktop-stop: not running" >&2
+  exit 0
+fi
+pid=$(cat "$PIDFILE")
+if ! kill "$pid" 2>/dev/null; then
+  rm -f "$PIDFILE"
+  exit 0
+fi
+i=0
+while [ $i -lt 50 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+kill -9 "$pid" 2>/dev/null
+exit 0

@@ -1,0 +1,144 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: >-
+          Legs to build, space-separated: ubuntu-24.04 debian-13 alpine-3.25 nix-2.36.
+          Append +desktop to also build that distro's desktop overlay.
+        default: "ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36"
+      tag:
+        description: "Release tag YYYY.MM.DD-N. Empty: build only, no release."
+        default: ""
+  push:
+    tags: ["20[0-9][0-9].[0-9][0-9].[0-9][0-9]-*"]
+
+permissions: {}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - id: plan
+        env:
+          TARGETS: ${{ inputs.targets || 'ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36' }}
+          TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          known = {"ubuntu-24.04", "debian-13", "alpine-3.25", "nix-2.36"}
+          legs = []
+          for t in os.environ["TARGETS"].split():
+              distro, _, extra = t.partition("+")
+              if distro not in known or extra not in ("", "desktop"):
+                  raise SystemExit(f"unknown target {t}")
+              legs.append({"distro": distro, "desktop": extra == "desktop"})
+          tag = os.environ["TAG"]
+          if tag and not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}-\d+", tag):
+              raise SystemExit(f"bad tag {tag}")
+          print("matrix=" + json.dumps({"include": legs}))
+          print("tag=" + tag)
+          PY
+      - name: Create draft release
+        if: steps.plan.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: >-
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA"
+          --title "$TAG"
+          --notes "arm64 rootfs packs for PRoot. manifest.json lists every pack with its sha256, sizes and per-distro facts; <id>-aarch64.packages.txt lists the exact packages in each pack."
+
+  build:
+    needs: plan
+    name: ${{ matrix.distro }}${{ matrix.desktop && ' + desktop' || '' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      DISTRO: ${{ matrix.distro }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd mmdebstrap debian-archive-keyring
+          command -v zstd mmdebstrap gh python3
+          df -h /
+      - name: Base pack
+        run: sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ./build.sh base "$DISTRO"
+      - name: Desktop pack
+        id: desktop
+        if: matrix.desktop
+        continue-on-error: true
+        run: sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ./build.sh desktop "$DISTRO"
+      - name: Agent smoke
+        continue-on-error: true
+        run: sudo ./build.sh smoke "$DISTRO"
+      - name: Finalize
+        run: |
+          sudo ./build.sh finalize "$DISTRO"
+          cat out/*.pack.json
+          df -h /
+      - name: Upload to draft release
+        if: env.TAG != ''
+        run: >-
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber
+          out/*.tar.zst out/*.pack.json out/*.packages.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meta-${{ matrix.distro }}
+          path: |
+            out/*.pack.json
+            out/*.packages.txt
+          retention-days: 7
+      - name: Desktop result
+        if: matrix.desktop && steps.desktop.outcome != 'success'
+        run: |
+          echo "desktop overlay failed; the base pack was still uploaded"
+          exit 1
+
+  publish:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.outputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Merge fragments and verify assets
+        run: |
+          mkdir frag
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.pack.json' --dir frag
+          python3 tools/manifest.py merge --repo "$GITHUB_REPOSITORY" --release "$TAG" --out . frag/*.pack.json
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+            --jq "[.[] | select(.tag_name == \"$TAG\")][0].assets" > assets.json
+          python3 tools/manifest.py verify --assets assets.json manifest.json
+          cat manifest.json
+      - name: Attach manifest and publish
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber manifest.json SHA256SUMS
+          for f in frag/*.pack.json; do
+            gh release delete-asset "$TAG" "$(basename "$f")" --repo "$GITHUB_REPOSITORY" --yes
+          done
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isImmutable,assets --jq '{url, isImmutable, assets: [.assets[].name]}' || true

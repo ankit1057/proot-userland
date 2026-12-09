@@ -1,0 +1,4 @@
+#!/bin/sh
+# websockify 0.13.0 (LGPL-3.0, https://github.com/novnc/websockify), vendored without its
+# optional dependencies (numpy, redis, jwcrypto, requests). Licence: /usr/local/share/doc/websockify
+PYTHONPATH=/usr/local/lib/websockify${PYTHONPATH:+:$PYTHONPATH} exec python3 -m websockify "$@"
