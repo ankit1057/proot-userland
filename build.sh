@@ -1,19 +1,23 @@
 #!/bin/bash
 # Build arm64 rootfs packs for PRoot on a native arm64 Linux host. Needs root (chroot, mounts).
 #
-#   sudo ./build.sh base     <distro>   rootfs + base package set   -> <distro>-base pack
-#   sudo ./build.sh desktop  <distro>   desktop overlay on that tree  -> <distro>-desktop pack
-#   sudo ./build.sh smoke    <distro>   optional agent install check on the built tree
-#   sudo ./build.sh finalize <distro>   move finished packs and manifest fragments to ./out
+#   sudo ./build.sh base          <distro>  rootfs + base package set          -> <distro>-base pack
+#   sudo ./build.sh desktop       <distro>  offline desktop package repository -> <distro>-desktop pack
+#   sudo ./build.sh smoke-desktop <distro>  fresh tree from both packs: offline desktop-install, then run it
+#   sudo ./build.sh smoke-agents  <distro>  fresh tree from the base pack: install and run coding agents
+#   sudo ./build.sh finalize      <distro>  check pack hashes; packs and manifest fragments -> ./out
 #
 # distro: ubuntu-24.04 | debian-13 | alpine-3.25 | nix-2.36
 #
-# Every downloaded archive is checked against the sha256 in pins.env before use. Distro packages
-# are verified by the distro's own signed indexes; the exact package list ships beside each pack.
+# Inputs: every downloaded archive is checked against its sha256 in pins.env. Debian packages come
+# from a fixed snapshot.debian.org timestamp; Ubuntu and Alpine packages are installed at the exact
+# versions in locks/ (the build fails when the archive no longer has them).
+# Smoke tests never touch a packed tree: they extract the finished archives into throwaway
+# directories. finalize refuses a pack whose sha256 differs from the one recorded when it was built.
 set -euo pipefail
 shopt -s inherit_errexit
 
-CMD=${1:?usage: build.sh base|desktop|smoke|finalize <distro>}
+CMD=${1:?usage: build.sh base|desktop|smoke-desktop|smoke-agents|finalize <distro>}
 DISTRO=${2:?distro}
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=pins.env
@@ -26,8 +30,6 @@ STATE=$WORK/state
 OUT=${OUT:-$HERE/out}
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date +%s)}
 
-STD_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-NODE_PATH_DIR=/usr/local/lib/nodejs/bin
 case $DISTRO in
   ubuntu-24.04) FAMILY=apt; DNAME=ubuntu; LIBC=glibc; PKG=apt; PKG_INSTALL="apt-get install -y"; NODE_FROM=tarball ;;
   debian-13)    FAMILY=apt; DNAME=debian; LIBC=glibc; PKG=apt; PKG_INSTALL="apt-get install -y"; NODE_FROM=tarball ;;
@@ -35,12 +37,10 @@ case $DISTRO in
   alpine-3.25)  FAMILY=apk; DNAME=alpine; LIBC=musl;  PKG=apk; PKG_INSTALL="apk add"; NODE_FROM=apk ;;
   *) echo "unknown distro: $DISTRO" >&2; exit 2 ;;
 esac
-# Agents that ship glibc-only native parts are not claimed on musl.
-if [ "$LIBC" = glibc ]; then AGY=supported; OMP=supported; else AGY=untested; OMP=untested; fi
 if [ "$NODE_FROM" = tarball ]; then
-  PATHV=/usr/local/sbin:/usr/local/bin:$NODE_PATH_DIR:/usr/sbin:/usr/bin:/sbin:/bin
+  PATHV=/usr/local/sbin:/usr/local/bin:/usr/local/lib/nodejs/bin:/usr/sbin:/usr/bin:/sbin:/bin
 else
-  PATHV=$STD_PATH
+  PATHV=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fi
 if [ "$DNAME" = nix ]; then PATHV=/nix/var/nix/profiles/default/bin:$PATHV; fi
 BASE_ID=$DISTRO-base
@@ -57,8 +57,10 @@ APK_DESKTOP="tigervnc xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-settings x
 
 TAR_OPTS=(--sort=name "--mtime=@$SOURCE_DATE_EPOCH" --clamp-mtime --owner=0 --group=0 --numeric-owner
   --hard-dereference)
+MOUNTED=()
 
 log() { printf '\n== %s\n' "$*" >&2; }
+die() { echo "build: $*" >&2; exit 1; }
 
 # fetch URL SHA256 -> prints the local path; fails on a checksum mismatch.
 fetch() {
@@ -77,92 +79,114 @@ fetch() {
 }
 
 mount_chroot() {
-  mkdir -p "$R/proc" "$R/sys" "$R/dev" "$R/tmp"
-  mountpoint -q "$R/proc" || mount -t proc proc "$R/proc"
-  mountpoint -q "$R/sys" || mount -t sysfs sysfs "$R/sys"
-  if ! mountpoint -q "$R/dev"; then
-    mount --bind /dev "$R/dev"
-    mount --bind /dev/pts "$R/dev/pts"
+  local r=$1
+  mkdir -p "$r/proc" "$r/sys" "$r/dev" "$r/tmp"
+  mountpoint -q "$r/proc" || mount -t proc proc "$r/proc"
+  mountpoint -q "$r/sys" || mount -t sysfs sysfs "$r/sys"
+  if ! mountpoint -q "$r/dev"; then
+    mount --bind /dev "$r/dev"
+    mount --bind /dev/pts "$r/dev/pts"
   fi
-  rm -f "$R/etc/resolv.conf"
-  cat /etc/resolv.conf > "$R/etc/resolv.conf"
-  chmod 1777 "$R/tmp"
+  rm -f "$r/etc/resolv.conf"
+  cat /etc/resolv.conf > "$r/etc/resolv.conf"
+  chmod 1777 "$r/tmp"
+  MOUNTED+=("$r")
 }
 
-umount_chroot() {
-  local m
-  for m in dev/pts dev sys proc; do
-    if mountpoint -q "$R/$m" 2>/dev/null; then umount -l "$R/$m"; fi
+umount_all() {
+  local r m
+  for r in "${MOUNTED[@]}"; do
+    for m in dev/pts dev sys proc; do
+      if mountpoint -q "$r/$m" 2>/dev/null; then umount -l "$r/$m"; fi
+    done
   done
+  MOUNTED=()
 }
 
-# run 'shell command' inside the tree with a clean environment.
+# run ROOT 'shell command' inside a tree with a clean environment; run_offline also cuts the network.
 run() {
-  chroot "$R" /usr/bin/env -i HOME=/root TERM=dumb LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive \
-    PATH="$PATHV" /bin/sh -c "$1"
+  local r=$1
+  chroot "$r" /usr/bin/env -i HOME=/root TERM=dumb LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive \
+    PATH="$PATHV" /bin/sh -c "$2"
+}
+run_offline() {
+  local r=$1
+  unshare -n chroot "$r" /usr/bin/env -i HOME=/root TERM=dumb LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive \
+    PATH="$PATHV" /bin/sh -c "$2"
 }
 
 no_services() {
-  printf '#!/bin/sh\nexit 101\n' > "$R/usr/sbin/policy-rc.d"
-  chmod 755 "$R/usr/sbin/policy-rc.d"
+  printf '#!/bin/sh\nexit 101\n' > "$1/usr/sbin/policy-rc.d"
+  chmod 755 "$1/usr/sbin/policy-rc.d"
 }
 
-# Drop caches, logs, host identity and build-time leftovers.
+lock_args() { grep -v '^#' "$1" | tr '\n' ' '; }
+
+# Fail unless the installed package set is exactly the lock.
+check_lock() {
+  local r=$1 lock=$2 have
+  if [ "$FAMILY" = apt ]; then
+    have=$(run "$r" "dpkg-query -W -f='\${db:Status-Abbrev} \${Package}=\${Version}\n'" | awk '$1=="ii"{print $2}' | sort)
+  else
+    have=$(run "$r" "apk info -v 2>/dev/null" | sed -E 's/^(.+)-([0-9][^-]*-r[0-9]+)$/\1=\2/' | sort)
+  fi
+  if ! diff <(grep -v '^#' "$lock" | sort) <(printf '%s\n' "$have") >&2; then
+    die "installed packages differ from $lock (lines: < lock, > installed)"
+  fi
+}
+
+debian_sources() { # snapshot|live ROOT
+  if [ "$1" = snapshot ]; then
+    printf '%s\n' "deb $DEBIAN_SNAPSHOT_MIRROR $DEBIAN_SUITE main" \
+      "deb $DEBIAN_SNAPSHOT_MIRROR $DEBIAN_SUITE-updates main" \
+      "deb $DEBIAN_SNAPSHOT_SECURITY_MIRROR $DEBIAN_SUITE-security main" > "$2/etc/apt/sources.list"
+  else
+    printf '%s\n' "deb $DEBIAN_MIRROR $DEBIAN_SUITE main" "deb $DEBIAN_MIRROR $DEBIAN_SUITE-updates main" \
+      "deb $DEBIAN_SECURITY_MIRROR $DEBIAN_SUITE-security main" > "$2/etc/apt/sources.list"
+  fi
+}
+
+# Drop caches, logs, host identity and build-time leftovers. Debian trees get live mirrors back.
 normalise() {
-  rm -rf "$R"/var/lib/apt/lists/* "$R"/var/cache/apt/* "$R"/var/cache/apk/* \
-    "$R"/tmp/* "$R"/var/tmp/* "$R"/root/.cache "$R"/root/.npm "$R"/root/.config/pip
-  find "$R/tmp" -mindepth 1 -delete 2>/dev/null || true
-  find "$R/var/log" -type f -delete 2>/dev/null || true
-  rm -f "$R"/etc/machine-id "$R"/var/lib/dbus/machine-id "$R"/etc/ssh/ssh_host_* \
-    "$R"/root/.bash_history "$R"/root/.python_history "$R"/root/.wget-hsts "$R"/root/.lesshst \
-    "$R"/usr/sbin/policy-rc.d "$R"/var/cache/debconf/*-old "$R"/var/lib/dpkg/*-old
-  rm -f "$R/etc/resolv.conf"
-  : > "$R/etc/resolv.conf"
+  local r=$1
+  rm -rf "$r"/var/lib/apt/lists/* "$r"/var/cache/apt/* "$r"/var/cache/apk/* \
+    "$r"/tmp/* "$r"/var/tmp/* "$r"/root/.cache "$r"/root/.npm "$r"/root/.config/pip
+  find "$r/tmp" -mindepth 1 -delete 2>/dev/null || true
+  find "$r/var/log" -type f -delete 2>/dev/null || true
+  rm -f "$r"/etc/machine-id "$r"/var/lib/dbus/machine-id "$r"/etc/ssh/ssh_host_* \
+    "$r"/root/.bash_history "$r"/root/.python_history "$r"/root/.wget-hsts "$r"/root/.lesshst \
+    "$r"/usr/sbin/policy-rc.d "$r"/var/cache/debconf/*-old "$r"/var/lib/dpkg/*-old \
+    "$r"/etc/apt/apt.conf.d/99mmdebstrap
+  if [ "$DNAME" = debian ] || [ "$DNAME" = nix ]; then debian_sources live "$r"; fi
+  rm -f "$r/etc/resolv.conf"
+  : > "$r/etc/resolv.conf"
 }
 
-# Compress a finished tar and record its sizes. The tar size is the uncompressed size; hard links
-# are stored as copies (--hard-dereference), so it matches what an extractor writes to disk.
-pack_tar() {
-  local id=$1 tarf=$2 z=$STATE/$1-aarch64.tar.zst
+# Pack a directory as <id>-aarch64.tar.zst in $STATE and record its sizes and sha256. The tar size is
+# the uncompressed size; hard links are stored as copies, so it matches what an extractor writes.
+pack_dir() {
+  local dir=$1 id=$2 tarf=$WORK/$2.tar z=$STATE/$2-aarch64.tar.zst
+  tar -C "$dir" "${TAR_OPTS[@]}" --one-file-system --exclude='./dev/*' --exclude='./proc/*' \
+    --exclude='./sys/*' -cf "$tarf" .
   stat -c %s "$tarf" > "$STATE/$id.ubytes"
   zstd -19 -T0 -q -f -o "$z" "$tarf"
   rm -f "$tarf"
-  log "$id: $(cat "$STATE/$id.ubytes") bytes uncompressed, $(stat -c %s "$z") bytes .tar.zst"
+  sha256sum "$z" | cut -c1-64 > "$STATE/$id.sha256"
+  log "$id: $(cat "$STATE/$id.ubytes") bytes uncompressed, $(stat -c %s "$z") bytes .tar.zst, sha256 $(cat "$STATE/$id.sha256")"
 }
 
-pack_full() {
-  local id=$1 tarf=$WORK/$1.tar
-  tar -C "$R" "${TAR_OPTS[@]}" --one-file-system --exclude='./dev/*' --exclude='./proc/*' \
-    --exclude='./sys/*' -cf "$tarf" .
-  pack_tar "$id" "$tarf"
-}
-
-snapshot() {
-  (cd "$R" && find . \( -path ./proc -o -path ./sys -o -path ./dev \) -prune -o \
-    -printf '%p\t%y\t%s\t%T@\t%m\t%l\n') | sort
-}
-
-# Overlay pack: every path that is new or changed since the base snapshot. Paths the overlay
-# step removed cannot be expressed in a tar overlay; they are listed in the log.
-pack_delta() {
-  local id=$1 tarf=$WORK/$1.tar list=$WORK/$1.list
-  comm -13 "$STATE/base.snap" "$STATE/desk.snap" | cut -f1 > "$list"
-  comm -23 <(cut -f1 "$STATE/base.snap") <(cut -f1 "$STATE/desk.snap") > "$STATE/$id.removed"
-  log "$id: $(wc -l < "$list") new or changed paths; $(wc -l < "$STATE/$id.removed") removed paths"
-  head -n 50 "$STATE/$id.removed" >&2 || true
-  tr '\n' '\0' < "$list" | tar -C "$R" "${TAR_OPTS[@]}" --no-recursion --null -T - -cf "$tarf"
-  pack_tar "$id" "$tarf"
-}
+extract() { zstd -dc "$1" | tar -x --numeric-owner -C "$2"; }
 
 record_packages() {
+  local r=$1
   if [ "$FAMILY" = apt ]; then
-    run "dpkg-query -W -f='\${Package}\t\${Version}\t\${Architecture}\n'"
+    run "$r" "dpkg-query -W -f='\${Package}\t\${Version}\t\${Architecture}\n'"
   else
-    run "apk info -v 2>/dev/null | sort"
+    run "$r" "apk info -v 2>/dev/null | sort"
   fi
   if [ "$DNAME" = nix ]; then
     echo "# nix store, default profile closure"
-    run "nix-store -q --requisites /nix/var/nix/profiles/default"
+    run "$r" "nix-store -q --requisites /nix/var/nix/profiles/default"
   fi
 }
 
@@ -186,11 +210,11 @@ boot_debian() {
     --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
     --dpkgopt='path-exclude=/usr/share/man/*' --dpkgopt='path-exclude=/usr/share/info/*' \
     --dpkgopt='path-exclude=/usr/share/doc/*' --dpkgopt='path-include=/usr/share/doc/*/copyright' \
-    --aptopt='Acquire::Retries "3"' \
+    --aptopt='Acquire::Retries "3"' --aptopt='Acquire::Check-Valid-Until "false"' \
     "$DEBIAN_SUITE" "$R" \
-    "deb $DEBIAN_MIRROR $DEBIAN_SUITE main" \
-    "deb $DEBIAN_MIRROR $DEBIAN_SUITE-updates main" \
-    "deb $DEBIAN_SECURITY_MIRROR $DEBIAN_SUITE-security main"
+    "deb $DEBIAN_SNAPSHOT_MIRROR $DEBIAN_SUITE main" \
+    "deb $DEBIAN_SNAPSHOT_MIRROR $DEBIAN_SUITE-updates main" \
+    "deb $DEBIAN_SNAPSHOT_SECURITY_MIRROR $DEBIAN_SUITE-security main"
 }
 
 boot_alpine() {
@@ -238,161 +262,243 @@ EOF
 {"version": 2, "flakes": [{"from": {"type": "indirect", "id": "nixpkgs"},
   "to": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "$NIXPKGS_REV"}}]}
 EOF
-  run "$nixp/bin/nix-store --load-db < /tmp/nix.reginfo"
-  run "$nixp/bin/nix-env -p /nix/var/nix/profiles/default -i $nixp $cacert"
+  run "$R" "$nixp/bin/nix-store --load-db < /tmp/nix.reginfo"
+  run "$R" "$nixp/bin/nix-env -p /nix/var/nix/profiles/default -i $nixp $cacert"
   cat > "$R/etc/profile.d/nix.sh" <<'EOF'
 case ":$PATH:" in *:/nix/var/nix/profiles/default/bin:*) ;; *) PATH="/nix/var/nix/profiles/default/bin:$PATH" ;; esac
 export PATH
 EOF
-  run 'nix --version && nix-instantiate --eval -E "1 + 1"'
+  run "$R" 'nix --version && nix-instantiate --eval -E "1 + 1"'
 }
 
 install_websockify() {
-  local f src=$WORK/websockify l
+  local s=$1 f src=$WORK/websockify l
   f=$(fetch "$WEBSOCKIFY_URL" "$WEBSOCKIFY_SHA256")
   rm -rf "$src"
-  mkdir -p "$src" "$R/usr/local/lib/websockify" "$R/usr/local/share/doc/websockify"
+  mkdir -p "$src" "$s/usr/local/lib/websockify" "$s/usr/local/share/doc/websockify"
   tar -xzf "$f" -C "$src" --strip-components=1 --no-same-owner
-  cp -r "$src/websockify" "$R/usr/local/lib/websockify/"
+  cp -r "$src/websockify" "$s/usr/local/lib/websockify/"
   for l in "$src"/COPYING* "$src"/LICENSE* "$src"/docs/LICENSE*; do
-    if [ -f "$l" ]; then cp "$l" "$R/usr/local/share/doc/websockify/"; fi
+    if [ -f "$l" ]; then cp "$l" "$s/usr/local/share/doc/websockify/"; fi
   done
-  install -m 755 "$HERE/files/websockify" "$R/usr/local/bin/websockify"
+  install -m 755 "$HERE/files/websockify" "$s/usr/local/bin/websockify"
 }
 
-# Xvnc runs with GLX disabled (desktop-start passes -extension GLX), so the Mesa drivers and
-# LLVM are dead weight. Empty stand-ins satisfy the GL vendor dependencies of libglx0/libegl1.
-# Their epoch keeps apt from replacing them; install the real packages explicitly to get GL.
-stub_mesa() {
-  local p d
+# Xvnc runs with GLX disabled (desktop-start passes -extension GLX), so the Mesa drivers are dead
+# weight. Empty stand-ins satisfy the GL vendor dependencies of libglx0/libegl1; their epoch keeps apt
+# from replacing them. Install the real packages explicitly to get OpenGL.
+make_stubs() {
+  local out=$1 p d
   for p in libglx-mesa0 libegl-mesa0; do
     d=$WORK/stub-$p
+    rm -rf "$d"
     mkdir -p "$d/DEBIAN"
     printf '%s\n' "Package: $p" "Version: 999:0" "Architecture: arm64" "Multi-Arch: same" \
       "Maintainer: rootfs builder <root@localhost>" "Section: oldlibs" "Priority: optional" \
       "Description: empty stand-in, this rootfs ships no OpenGL drivers" > "$d/DEBIAN/control"
-    dpkg-deb --root-owner-group --build "$d" "$R/tmp/$p-stub.deb" >/dev/null
+    dpkg-deb --root-owner-group --build "$d" "$out/${p}_999.0_arm64.deb" >/dev/null
   done
-  run "dpkg -i /tmp/libglx-mesa0-stub.deb /tmp/libegl-mesa0-stub.deb"
 }
 
-# Fewer processes: hide optional autostart entries (keep the settings daemon), no compositor.
-tune_xfce() {
-  local f
-  for f in "$R"/etc/xdg/autostart/*.desktop; do
-    [ -e "$f" ] || continue
-    case ${f##*/} in xfsettingsd.desktop) continue ;; esac
-    sed -i '/^\[Desktop Entry\]/a Hidden=true' "$f"
-  done
-  f=$R/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
-  if [ -f "$f" ]; then
-    sed -i 's/\(name="use_compositing" type="bool" value="\)true"/\1false"/' "$f"
-  fi
+# Flat apt repository index with an unsigned Release; the pack's sha256 is the integrity check.
+index_apt_repo() {
+  local repo=$1
+  (cd "$repo" && dpkg-scanpackages --multiversion . /dev/null > Packages 2>/dev/null)
+  {
+    echo "Origin: desktop-pack"
+    echo "Label: desktop-pack"
+    echo "Architectures: arm64 all"
+    echo "Date: $(date -u -d "@$SOURCE_DATE_EPOCH" '+%a, %d %b %Y %H:%M:%S UTC')"
+    echo "SHA256:"
+    echo " $(sha256sum "$repo/Packages" | cut -c1-64) $(stat -c %s "$repo/Packages") Packages"
+  } > "$repo/Release"
 }
 
 cmd_base() {
+  local world
   rm -rf "$WORK"
   mkdir -p "$R" "$STATE"
-  trap umount_chroot EXIT
+  trap umount_all EXIT
   log "bootstrap $DISTRO"
   case $DNAME in
     ubuntu) boot_ubuntu ;;
     debian|nix) boot_debian ;;
     alpine) boot_alpine ;;
   esac
-  mount_chroot
+  mount_chroot "$R"
   log "base package set"
-  if [ "$FAMILY" = apt ]; then
-    no_services
-    run "apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends $(echo $APT_BASE)"
-  else
-    run "apk update && apk upgrade && apk add $(echo $APK_BASE)"
-  fi
+  case $DNAME in
+    ubuntu)
+      no_services "$R"
+      run "$R" "apt-get update && apt-get install -y --no-install-recommends --allow-downgrades $(lock_args "$HERE/locks/$BASE_ID.lock")"
+      check_lock "$R" "$HERE/locks/$BASE_ID.lock" ;;
+    debian|nix)
+      no_services "$R"
+      run "$R" "apt-get update && apt-get -y upgrade && apt-get install -y --no-install-recommends $(echo $APT_BASE)" ;;
+    alpine)
+      world=$(cat "$R/etc/apk/world")
+      run "$R" "apk update && apk add $(lock_args "$HERE/locks/$BASE_ID.lock")"
+      printf '%s\n' $world $APK_BASE | sort -u > "$R/etc/apk/world"
+      check_lock "$R" "$HERE/locks/$BASE_ID.lock" ;;
+  esac
   if [ "$NODE_FROM" = tarball ]; then install_node; fi
   if [ "$DNAME" = nix ]; then install_nix; fi
   log "facts"
   install -m 755 "$HERE/tests/probe-facts.sh" "$R/tmp/probe-facts.sh"
-  run /tmp/probe-facts.sh > "$STATE/$BASE_ID.facts"
+  run "$R" /tmp/probe-facts.sh > "$STATE/$BASE_ID.facts"
   cat "$STATE/$BASE_ID.facts" >&2
-  if grep -q '^[A-Za-z]*=MISSING$' "$STATE/$BASE_ID.facts"; then
-    echo "a required path is missing from the tree" >&2
-    exit 1
-  fi
-  { grep '^#' "$STATE/$BASE_ID.facts" || true; record_packages; } > "$STATE/$BASE_ID.packages.txt"
-  umount_chroot
-  normalise
+  if grep -q '^[A-Za-z]*=MISSING$' "$STATE/$BASE_ID.facts"; then die "a required path is missing from the tree"; fi
+  { grep '^#' "$STATE/$BASE_ID.facts" || true; record_packages "$R"; } > "$STATE/$BASE_ID.packages.txt"
+  umount_all
+  normalise "$R"
   distro_version > "$STATE/version"
   log "pack $BASE_ID (version $(cat "$STATE/version"))"
-  pack_full "$BASE_ID"
-  snapshot > "$STATE/base.snap"
+  pack_dir "$R" "$BASE_ID"
   du -sh "$R" >&2
 }
 
+# The desktop pack is an offline package repository plus desktop-install, which installs it with the
+# distro's own package manager. Packages are resolved on a throwaway copy of the base tree.
 cmd_desktop() {
-  [ -f "$STATE/base.snap" ] || { echo "run base first" >&2; exit 1; }
-  # The Nix pack is a Debian 13 userland plus Nix, so its overlay uses the Debian package set.
-  trap umount_chroot EXIT
-  mount_chroot
-  log "desktop package set"
+  local D=$WORK/desk-build S=$WORK/desk-stage repo want before after names f
+  [ -f "$STATE/$BASE_ID.sha256" ] || die "run base first"
+  rm -rf "$D" "$S"
+  cp -a "$R" "$D"
+  repo=$S/usr/local/share/desktop/repo
+  mkdir -p "$repo" "$S/usr/local/bin"
+  trap umount_all EXIT
+  mount_chroot "$D"
   if [ "$FAMILY" = apt ]; then
-    no_services
-    if [ "${DESKTOP_GL:-0}" = 0 ]; then stub_mesa; fi
-    run "apt-get update && apt-get install -y --no-install-recommends $(echo $APT_DESKTOP)"
+    no_services "$D"
+    make_stubs "$repo"
+    cp "$repo"/*_999.0_arm64.deb "$D/tmp/"
+    run "$D" "dpkg -i /tmp/*_999.0_arm64.deb"
+    if [ -f "$HERE/locks/$DESK_ID.lock" ]; then want=$(lock_args "$HERE/locks/$DESK_ID.lock"); else want=$(echo $APT_DESKTOP); fi
+    if [ "$DNAME" = debian ] || [ "$DNAME" = nix ]; then debian_sources snapshot "$D"; fi
+    run "$D" "apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --download-only --no-install-recommends $want"
+    cp "$D"/var/cache/apt/archives/*.deb "$repo/"
+    index_apt_repo "$repo"
+    awk '/^Package:/{p=$2} /^Version:/{print p"\t"$2}' "$repo/Packages" | sort > "$STATE/$DESK_ID.packages.txt"
+    echo $APT_DESKTOP | tr ' ' '\n' > "$S/usr/local/share/desktop/packages"
   else
-    run "apk update && apk add $(echo $APK_DESKTOP)"
+    before=$(run "$D" "apk info -v 2>/dev/null | sort")
+    run "$D" "apk update && apk add $(lock_args "$HERE/locks/$DESK_ID.lock")"
+    after=$(run "$D" "apk info -v 2>/dev/null | sort")
+    comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") > "$STATE/$DESK_ID.packages.txt"
+    names=$(sed -E 's/^(.+)-([0-9][^-]*-r[0-9]+)$/\1/' "$STATE/$DESK_ID.packages.txt" | tr '\n' ' ')
+    run "$D" "mkdir -p /tmp/desktop-repo && cd /tmp/desktop-repo && apk fetch $names"
+    while read -r f; do
+      [ -f "$D/tmp/desktop-repo/$f.apk" ] || die "fetched packages do not match the lock: $f.apk missing"
+    done < "$STATE/$DESK_ID.packages.txt"
+    run "$D" "cd /tmp/desktop-repo && apk index --allow-untrusted -o APKINDEX.tar.gz *.apk"
+    cp "$D"/tmp/desktop-repo/* "$repo/"
+    echo $APK_DESKTOP | tr ' ' '\n' > "$S/usr/local/share/desktop/packages"
   fi
-  install_websockify
-  install -m 755 "$HERE/files/desktop-start" "$R/usr/local/bin/desktop-start"
-  install -m 755 "$HERE/files/desktop-stop" "$R/usr/local/bin/desktop-stop"
-  tune_xfce
-  run "fc-cache -f >/dev/null 2>&1 || true"
-  record_packages > "$STATE/$DESK_ID.packages.txt"
-  umount_chroot
-  normalise
-  snapshot > "$STATE/desk.snap"
-  log "pack $DESK_ID"
-  pack_delta "$DESK_ID"
-  log "desktop smoke test"
-  mount_chroot
-  install -m 755 "$HERE/tests/desktop-smoke.sh" "$R/tmp/desktop-smoke.sh"
-  install -m 644 "$HERE/tests/ws-rfb-check.py" "$R/tmp/ws-rfb-check.py"
-  run /tmp/desktop-smoke.sh
-  umount_chroot
-  touch "$STATE/$DESK_ID.ok"
+  umount_all
+  install_websockify "$S"
+  install -m 755 "$HERE/files/desktop-install" "$S/usr/local/bin/desktop-install"
+  install -m 755 "$HERE/files/desktop-start" "$S/usr/local/bin/desktop-start"
+  install -m 755 "$HERE/files/desktop-stop" "$S/usr/local/bin/desktop-stop"
+  log "pack $DESK_ID ($(ls "$repo" | wc -l) repository files)"
+  pack_dir "$S" "$DESK_ID"
 }
 
-# Does the coding agent install and start on this tree? Runs after packing, so it changes no pack.
-cmd_smoke() {
-  local res=untested
-  trap umount_chroot EXIT
-  mount_chroot
-  if run "npm install -g --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code > /tmp/agent-smoke.log 2>&1 && claude --version"; then
-    res=supported
-  else
-    tail -n 40 "$R/tmp/agent-smoke.log" >&2 || true
-  fi
-  echo "$res" > "$STATE/agent.claude"
-  log "claude: $res"
+# Fresh tree from the finished packs: base, then the desktop pack, then desktop-install with the
+# network cut, then start the desktop and connect to it.
+cmd_smoke_desktop() {
+  local T=$WORK/smoke-desktop du0 du1
+  rm -rf "$T"
+  mkdir -p "$T"
+  extract "$STATE/$BASE_ID-aarch64.tar.zst" "$T"
+  du0=$(du -sxb "$T" | cut -f1)
+  extract "$STATE/$DESK_ID-aarch64.tar.zst" "$T"
+  trap umount_all EXIT
+  mount_chroot "$T"
+  log "desktop-install, offline"
+  run_offline "$T" /usr/local/bin/desktop-install
+  install -m 755 "$HERE/tests/desktop-smoke.sh" "$T/tmp/desktop-smoke.sh"
+  install -m 644 "$HERE/tests/ws-rfb-check.py" "$T/tmp/ws-rfb-check.py"
+  run "$T" /tmp/desktop-smoke.sh
+  umount_all
+  rm -f "$T"/tmp/desktop-smoke.sh "$T"/tmp/ws-rfb-check.py
+  du1=$(du -sxb "$T" | cut -f1)
+  echo $((du1 - du0)) > "$STATE/$DESK_ID.installed"
+  log "desktop installed: $((du1 - du0)) bytes over the base tree"
+}
+
+agent_result() { # check-function tree; prints supported only when the check passed
+  if "$@" >&2; then echo supported; else echo untested; fi
+}
+
+claude_smoke() {
+  run "$1" "npm install -g --no-fund --no-audit --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@$CLAUDE_CODE_VERSION > /tmp/claude.log 2>&1 && claude --version" \
+    || { tail -n 20 "$1/tmp/claude.log" >&2; return 1; }
+}
+
+agy_smoke() {
+  local f
+  f=$(fetch "$AGY_INSTALL_URL" "$AGY_INSTALL_SHA256")
+  cp "$f" "$1/tmp/agy-install.sh"
+  run "$1" "AGY_CLI_DISABLE_AUTO_UPDATE=true bash /tmp/agy-install.sh > /tmp/agy.log 2>&1 && AGY_CLI_DISABLE_AUTO_UPDATE=true /root/.local/bin/agy --version" \
+    || { tail -n 20 "$1/tmp/agy.log" >&2; return 1; }
+}
+
+omp_smoke() {
+  local f o=$1/opt/omp-smoke out
+  f=$(fetch "$BUN_URL" "$BUN_SHA256")
+  mkdir -p "$o"
+  unzip -q -o "$f" -d "$o/bun"
+  printf '{"name":"omp-smoke","private":true,"dependencies":{"@oh-my-pi/pi-coding-agent":"%s","@oh-my-pi/pi-natives-linux-arm64":"%s"}}\n' \
+    "$OMP_VERSION" "$OMP_VERSION" > "$o/package.json"
+  out=$(run "$1" "cd /opt/omp-smoke && npm install --no-fund --no-audit > /tmp/omp.log 2>&1 && HOME=/tmp OMP_SKIP_SETUP=1 /opt/omp-smoke/bun/bun-linux-aarch64/bun node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js --version") \
+    || { tail -n 20 "$1/tmp/omp.log" >&2; return 1; }
+  echo "$out"
+  case $out in *"$OMP_VERSION"*) return 0 ;; *) return 1 ;; esac
+}
+
+# Fresh tree from the base pack; the results become the manifest's agents facts.
+cmd_smoke_agents() {
+  local T=$WORK/smoke-agents
+  rm -rf "$T"
+  mkdir -p "$T"
+  extract "$STATE/$BASE_ID-aarch64.tar.zst" "$T"
+  trap umount_all EXIT
+  mount_chroot "$T"
+  agent_result claude_smoke "$T" > "$STATE/agent.claude"
+  agent_result agy_smoke "$T" > "$STATE/agent.agy"
+  agent_result omp_smoke "$T" > "$STATE/agent.omp"
+  log "agents: claude $(cat "$STATE/agent.claude"), agy $(cat "$STATE/agent.agy"), omp $(cat "$STATE/agent.omp")"
+}
+
+verify_sha() { # id expected
+  local got
+  got=$(sha256sum "$STATE/$1-aarch64.tar.zst" | cut -c1-64)
+  if [ -z "$2" ] || [ "$got" != "$2" ]; then die "$1 changed after it was built: now $got, recorded '${2}'"; fi
+  log "$1 sha256 unchanged since build: $got"
 }
 
 fragment() {
-  local id=$1 kind=$2 req=$3 ver
+  local id=$1 kind=$2 req=$3
   shift 3
-  ver=$(cat "$STATE/version")
   mv "$STATE/$id-aarch64.tar.zst" "$OUT/"
   cp "$STATE/$id.packages.txt" "$OUT/$id-aarch64.packages.txt"
-  python3 "$HERE/tools/manifest.py" fragment --id "$id" --distro "$DNAME" --version "$ver" \
+  python3 "$HERE/tools/manifest.py" fragment --id "$id" --distro "$DNAME" --version "$(cat "$STATE/version")" \
     --kind "$kind" --libc "$LIBC" --file "$OUT/$id-aarch64.tar.zst" \
     --uncompressed "$(cat "$STATE/$id.ubytes")" --requires "$req" "$@" > "$OUT/$id.pack.json"
 }
 
+agent() { local v; v=$(cat "$STATE/agent.$1" 2>/dev/null || true); echo "${v:-untested}"; }
+
+# BASE_SHA / DESK_SHA come from the build steps' outputs; DESK_OK=1 only when the desktop smoke passed.
 cmd_finalize() {
-  local claude
   mkdir -p "$OUT"
-  claude=$(cat "$STATE/agent.claude" 2>/dev/null || echo untested)
-  fragment "$BASE_ID" base "" --facts "$STATE/$BASE_ID.facts" --pkg "$PKG" \
-    --pkg-install "$PKG_INSTALL" --default-path "$PATHV" --agents "claude=$claude,agy=$AGY,omp=$OMP"
-  if [ -f "$STATE/$DESK_ID.ok" ]; then fragment "$DESK_ID" desktop "$BASE_ID"; fi
+  verify_sha "$BASE_ID" "${BASE_SHA:-}"
+  if [ "${DESK_OK:-0}" = 1 ]; then verify_sha "$DESK_ID" "${DESK_SHA:-}"; fi
+  fragment "$BASE_ID" base "" --facts "$STATE/$BASE_ID.facts" --pkg "$PKG" --pkg-install "$PKG_INSTALL" \
+    --default-path "$PATHV" --agents "claude=$(agent claude),agy=$(agent agy),omp=$(agent omp)"
+  if [ "${DESK_OK:-0}" = 1 ]; then
+    fragment "$DESK_ID" desktop "$BASE_ID:$BASE_SHA" --installed "$(cat "$STATE/$DESK_ID.installed")"
+  fi
   chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$OUT"
   ls -l "$OUT" >&2
 }
@@ -400,7 +506,8 @@ cmd_finalize() {
 case $CMD in
   base) cmd_base ;;
   desktop) cmd_desktop ;;
-  smoke) cmd_smoke ;;
+  smoke-desktop) cmd_smoke_desktop ;;
+  smoke-agents) cmd_smoke_agents ;;
   finalize) cmd_finalize ;;
   *) echo "unknown command: $CMD" >&2; exit 2 ;;
 esac

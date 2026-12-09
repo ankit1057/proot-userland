@@ -6,7 +6,7 @@ on:
       targets:
         description: >-
           Legs to build, space-separated: ubuntu-24.04 debian-13 alpine-3.25 nix-2.36.
-          Append +desktop to also build that distro's desktop overlay.
+          Append +desktop to also build that distro's desktop pack.
         default: "ubuntu-24.04+desktop debian-13+desktop alpine-3.25+desktop nix-2.36+desktop"
       tag:
         description: "Release tag YYYY.MM.DD-N. Empty: build only, no release."
@@ -45,15 +45,19 @@ jobs:
           print("matrix=" + json.dumps({"include": legs}))
           print("tag=" + tag)
           PY
-      - name: Create draft release
+      - name: Create or reuse the draft release
         if: steps.plan.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.plan.outputs.tag }}
-        run: >-
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA"
-          --title "$TAG"
-          --notes "arm64 rootfs packs for PRoot. manifest.json lists every pack with its sha256, sizes and per-distro facts; <id>-aarch64.packages.txt lists the exact packages in each pack."
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq "[.[] | select(.tag_name == \"$TAG\")][0].draft // \"none\"")
+          case $state in
+            true) echo "reusing draft $TAG" ;;
+            none) gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$TAG" \
+                    --notes "arm64 rootfs packs for PRoot. manifest.json lists every pack with its sha256, sizes and per-distro facts; <id>-aarch64.packages.txt lists the exact packages in each pack." ;;
+            *) echo "$TAG is already published" >&2; exit 1 ;;
+          esac
 
   build:
     needs: plan
@@ -69,6 +73,7 @@ jobs:
       DISTRO: ${{ matrix.distro }}
       TAG: ${{ needs.plan.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
+      STATE: /var/tmp/rootfs-build/${{ matrix.distro }}/state
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,22 +81,37 @@ jobs:
       - name: Host tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd mmdebstrap debian-archive-keyring
-          command -v zstd mmdebstrap gh python3
+          sudo apt-get install -y -qq zstd mmdebstrap debian-archive-keyring dpkg-dev unzip
+          command -v zstd mmdebstrap dpkg-scanpackages unshare gh python3
           df -h /
       - name: Base pack
-        run: sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ./build.sh base "$DISTRO"
+        id: base
+        run: |
+          sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ./build.sh base "$DISTRO"
+          echo "sha256=$(sudo cat "$STATE/$DISTRO-base.sha256")" >> "$GITHUB_OUTPUT"
       - name: Desktop pack
         id: desktop
         if: matrix.desktop
         continue-on-error: true
-        run: sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ./build.sh desktop "$DISTRO"
+        run: |
+          sudo env SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" ./build.sh desktop "$DISTRO"
+          echo "sha256=$(sudo cat "$STATE/$DISTRO-desktop.sha256")" >> "$GITHUB_OUTPUT"
+      # Smoke tests run on throwaway trees extracted from the finished packs, after the hashes above.
+      - name: Desktop smoke (offline install from the pack)
+        id: dsmoke
+        if: matrix.desktop && steps.desktop.outcome == 'success'
+        continue-on-error: true
+        run: sudo ./build.sh smoke-desktop "$DISTRO"
       - name: Agent smoke
         continue-on-error: true
-        run: sudo ./build.sh smoke "$DISTRO"
-      - name: Finalize
+        run: sudo ./build.sh smoke-agents "$DISTRO"
+      - name: Finalize (pack hashes must be unchanged)
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha256 }}
+          DESK_SHA: ${{ steps.desktop.outputs.sha256 }}
+          DESK_OK: ${{ steps.dsmoke.outcome == 'success' && '1' || '0' }}
         run: |
-          sudo ./build.sh finalize "$DISTRO"
+          sudo env BASE_SHA="$BASE_SHA" DESK_SHA="$DESK_SHA" DESK_OK="$DESK_OK" ./build.sh finalize "$DISTRO"
           cat out/*.pack.json
           df -h /
       - name: Upload to draft release
@@ -107,14 +127,15 @@ jobs:
             out/*.packages.txt
           retention-days: 7
       - name: Desktop result
-        if: matrix.desktop && steps.desktop.outcome != 'success'
+        if: matrix.desktop && (steps.desktop.outcome != 'success' || steps.dsmoke.outcome != 'success')
         run: |
-          echo "desktop overlay failed; the base pack was still uploaded"
+          echo "desktop pack failed to build or its smoke test failed"
           exit 1
 
+  # Publishes only when every leg succeeded; otherwise the draft stays and can be rebuilt.
   publish:
     needs: [plan, build]
-    if: ${{ !cancelled() && needs.plan.outputs.tag != '' }}
+    if: ${{ needs.build.result == 'success' && needs.plan.outputs.tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -141,4 +162,4 @@ jobs:
             gh release delete-asset "$TAG" "$(basename "$f")" --repo "$GITHUB_REPOSITORY" --yes
           done
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isImmutable,assets --jq '{url, isImmutable, assets: [.assets[].name]}' || true
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isImmutable --jq '{url, isImmutable}' || true

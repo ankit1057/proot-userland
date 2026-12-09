@@ -12,11 +12,11 @@ import os
 import re
 import sys
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_PACKS = 16                 # consumers refuse a manifest with more packs
 MAX_MANIFEST_BYTES = 64 * 1024  # consumers refuse a larger manifest
-PROBED = ["shell", "loginShell", "loader", "envPath", "bashrc", "profileDir", "node", "python"]
-FACT_ORDER = ["shell", "loginShell", "loader", "envPath", "bashrc", "profileDir",
+PROBED = ["shell", "loginShell", "zsh", "loader", "envPath", "bashrc", "profileDir", "node", "python"]
+FACT_ORDER = ["shell", "loginShell", "zsh", "loader", "envPath", "bashrc", "profileDir",
               "pkg", "pkgInstall", "node", "python", "defaultPath", "agents"]
 AGENTS = ["claude", "agy", "omp"]
 AGENT_VALUES = {"supported", "unsupported", "untested"}
@@ -24,8 +24,8 @@ PACK_ORDER = ["id", "distro", "version", "kind", "arch", "libc", "file", "url", 
               "compressedBytes", "uncompressedBytes", "requires", "facts", "desktop"]
 DISTRO_ORDER = {"ubuntu": 0, "debian": 1, "alpine": 2, "nix": 3}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-DESKTOP = {"start": "/usr/local/bin/desktop-start", "stop": "/usr/local/bin/desktop-stop",
-           "websocketPort": 6080, "display": ":1"}
+DESKTOP = {"install": "/usr/local/bin/desktop-install", "start": "/usr/local/bin/desktop-start",
+           "stop": "/usr/local/bin/desktop-stop", "websocketPort": 6080, "display": ":1"}
 
 
 def die(msg):
@@ -74,10 +74,13 @@ def check_pack(p):
             if facts["agents"].get(name) not in AGENT_VALUES:
                 die(f"{pid}: agents.{name} must be one of {sorted(AGENT_VALUES)}")
     else:
-        if len(p.get("requires", [])) != 1:
-            die(f"{pid}: a desktop pack requires exactly one base pack")
-        if p.get("desktop") != DESKTOP:
-            die(f"{pid}: desktop block differs from the scripts' defaults")
+        reqs = p.get("requires", [])
+        if len(reqs) != 1 or not HEX64.match(reqs[0].get("sha256", "")) or not reqs[0].get("id"):
+            die(f"{pid}: a desktop pack requires exactly one base pack, by id and sha256")
+        block = dict(p.get("desktop") or {})
+        installed = block.pop("installedBytes", 0)
+        if block != DESKTOP or not isinstance(installed, int) or installed <= 0:
+            die(f"{pid}: desktop block differs from the scripts' defaults or lacks installedBytes")
 
 
 def cmd_fragment(a):
@@ -86,7 +89,7 @@ def cmd_fragment(a):
         "arch": "aarch64", "libc": a.libc, "file": os.path.basename(a.file),
         "sha256": sha256_of(a.file), "compressedBytes": os.path.getsize(a.file),
         "uncompressedBytes": int(a.uncompressed),
-        "requires": [r for r in a.requires.split(",") if r],
+        "requires": [dict(zip(("id", "sha256"), r.split(":", 1))) for r in a.requires.split(",") if r],
     }
     if a.kind == "base":
         probed = read_facts(a.facts)
@@ -96,7 +99,7 @@ def cmd_fragment(a):
                       "agents": {n: agents.get(n, "untested") for n in AGENTS}})
         pack["facts"] = {k: facts[k] for k in FACT_ORDER}
     else:
-        pack["desktop"] = dict(DESKTOP)
+        pack["desktop"] = dict(DESKTOP, installedBytes=int(a.installed))
     check_pack(pack)
     json.dump(pack, sys.stdout, indent=2)
     sys.stdout.write("\n")
@@ -117,9 +120,10 @@ def cmd_merge(a):
         die("duplicate pack ids")
     for p in packs:
         check_pack(p)
+        by_id = {q["id"]: q for q in packs}
         for req in p["requires"]:
-            if req not in ids:
-                die(f"{p['id']} requires {req}, which is not in this release")
+            if req["id"] not in by_id or by_id[req["id"]]["sha256"] != req["sha256"]:
+                die(f"{p['id']} requires {req['id']} {req['sha256']}, which is not in this release")
         p["url"] = f"https://github.com/{a.repo}/releases/download/{a.release}/{p['file']}"
     ordered = [{k: p[k] for k in PACK_ORDER if k in p} for p in packs]
     data = json.dumps({"schema": SCHEMA, "release": a.release, "packs": ordered}, indent=2) + "\n"
@@ -169,6 +173,7 @@ def main():
     f.add_argument("--pkg-install")
     f.add_argument("--default-path")
     f.add_argument("--agents", default="")
+    f.add_argument("--installed", default="0")
     m = sub.add_parser("merge")
     m.add_argument("--repo", required=True)
     m.add_argument("--release", required=True)

@@ -11,7 +11,7 @@ echo "bashrc=$(first /etc/bash.bashrc /etc/bash/bashrc /etc/bashrc)"
 echo "profileDir=$(first /etc/profile.d)"
 echo "node=$(first /usr/local/lib/nodejs/bin/node /usr/bin/node)"
 echo "python=$(first /usr/bin/python3)"
-echo "# zsh=$(first /usr/bin/zsh /bin/zsh)"
+echo "zsh=$(first /usr/bin/zsh /bin/zsh)"
 for c in "bash --version" "zsh --version" "git --version" "python3 --version" "node --version" \
          "npm --version" "gcc --version" "curl --version" "ssh -V" "nix --version" "ldd --version"; do
   set -- $c

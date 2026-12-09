@@ -1,0 +1,54 @@
+#!/bin/sh
+# desktop-install: install the desktop packages shipped in /usr/local/share/desktop/repo, offline,
+# with the distro's own package manager. The package database, /etc/passwd and /etc/group are
+# updated by apt/dpkg or apk as for any other install: merged, never replaced.
+#
+# Run it once, as root, after extracting the desktop pack over its base pack. On success the
+# repository's package files are deleted to free space (set DESKTOP_KEEP_REPO=1 to keep them).
+set -eu
+D=/usr/local/share/desktop
+REPO=$D/repo
+STATE=/var/lib/desktop-pack
+PKGS=$(cat "$D/packages")
+
+if [ -f "$STATE/installed" ]; then
+  echo "desktop-install: already installed"
+  exit 0
+fi
+mkdir -p "$STATE"
+
+if command -v apt-get >/dev/null 2>&1; then
+  mkdir -p "$STATE/lists/partial" "$STATE/parts"
+  echo "deb [trusted=yes] file:$REPO ./" > "$STATE/sources.list"
+  # Only the local repository is consulted; the system's own source lists are left alone.
+  set -- -o Dir::Etc::SourceList="$STATE/sources.list" -o Dir::Etc::SourceParts="$STATE/parts" \
+    -o Dir::State::Lists="$STATE/lists" -o Acquire::Languages=none
+  apt-get "$@" update
+  # shellcheck disable=SC2086
+  DEBIAN_FRONTEND=noninteractive apt-get "$@" install -y --no-install-recommends $PKGS
+  rm -rf "$STATE/lists"
+elif command -v apk >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  apk add --no-network --allow-untrusted --repositories-file /dev/null --repository "$REPO" $PKGS
+else
+  echo "desktop-install: no apt-get or apk in this tree" >&2
+  exit 1
+fi
+
+# Fewer processes: hide optional autostart entries (keep the settings daemon); no compositor.
+for f in /etc/xdg/autostart/*.desktop; do
+  [ -e "$f" ] || continue
+  case ${f##*/} in xfsettingsd.desktop) continue ;; esac
+  grep -q '^Hidden=true' "$f" || sed -i '/^\[Desktop Entry\]/a Hidden=true' "$f"
+done
+f=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
+if [ -f "$f" ]; then
+  sed -i 's/\(name="use_compositing" type="bool" value="\)true"/\1false"/' "$f"
+fi
+fc-cache -f >/dev/null 2>&1 || true
+
+date -u '+%Y-%m-%dT%H:%M:%SZ' > "$STATE/installed"
+if [ "${DESKTOP_KEEP_REPO:-0}" != 1 ]; then
+  rm -f "$REPO"/*.deb "$REPO"/*.apk
+fi
+echo "desktop-install: done"
