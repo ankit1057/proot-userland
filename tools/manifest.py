@@ -67,6 +67,9 @@ def check_pack(p):
         for key in FACT_ORDER:
             if key not in facts or facts[key] in ("", "MISSING"):
                 die(f"{pid}: fact {key} missing")
+        want = {"glibc": "/ld-linux-", "musl": "/ld-musl-"}.get(p.get("libc"))
+        if not want or want not in facts["loader"]:
+            die(f"{pid}: loader {facts['loader']} does not match libc {p.get('libc')}")
         for name in AGENTS:
             if facts["agents"].get(name) not in AGENT_VALUES:
                 die(f"{pid}: agents.{name} must be one of {sorted(AGENT_VALUES)}")

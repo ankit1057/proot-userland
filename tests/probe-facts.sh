@@ -4,7 +4,8 @@
 first() { for p in "$@"; do if [ -e "$p" ]; then echo "$p"; return 0; fi; done; echo MISSING; }
 echo "shell=$(first /bin/bash /usr/bin/bash)"
 echo "loginShell=$(first /bin/bash /usr/bin/bash)"
-echo "loader=$(first /lib/ld-linux-aarch64.so.1 /lib/ld-musl-aarch64.so.1)"
+# musl first: Alpine's gcompat also installs a glibc-named shim at /lib/ld-linux-aarch64.so.1.
+echo "loader=$(first /lib/ld-musl-aarch64.so.1 /lib/ld-linux-aarch64.so.1)"
 echo "envPath=$(first /usr/bin/env /bin/env)"
 echo "bashrc=$(first /etc/bash.bashrc /etc/bash/bashrc /etc/bashrc)"
 echo "profileDir=$(first /etc/profile.d)"
